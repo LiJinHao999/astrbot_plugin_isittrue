@@ -128,6 +128,8 @@
 | `grok_search_system_prompt` | Grok 搜索系统提示词 | 见默认值 |
 | `max_content_chars` | 待核文本最大字符数（超长截断） | 2500 |
 | `max_search_chars` | 搜索资料写入 prompt 的上限 | 2000 |
+| `show_sources` | 在判定结果末尾附「📚 参考来源」，从本次搜索信源里按可信度排序（官方/学术 → 权威媒体 → 主流门户 → 社交）选取；关闭则只保留模型正文 | true |
+| `max_sources` | 末尾最多展示几条参考来源（1-10） | 5 |
 | `max_forward_depth` | 合并转发最大嵌套层数（硬上限 8） | 4 |
 | `max_forward_nodes` | 合并转发最大节点数（硬上限 100） | 40 |
 | `max_forward_fetch` | 远程 get_forward_msg 次数（硬上限 20，含嵌套；重复 id 跳过） | 8 |
@@ -205,6 +207,7 @@ AstrBot Provider 模式默认只用一个模型（`provider_id` 或默认 Provid
 | 引用图文 | 文本 + 图片一并送模型（需 `enable_vision`） |
 | 当前消息带图带字 | 一并提取；触发词会从文本中剥离 |
 | 合并转发（Nodes / Forward） | 尽量展开节点文本与图片；失败会在备注中说明 |
+| 未引用、只发触发词 | 自动取群里触发消息的前一条消息作为待核内容（OneBot `get_group_msg_history`，取不到时仍提示 @我 说明内容） |
 | 嵌套转发 | 框架 `extract_quoted_message_*` 会对引用里的转发做有限跳数展开；当前消息里的裸 Forward 走 OneBot `get_forward_msg` 尽力展开 |
 | 恶意深层嵌套 | 插件侧有硬预算：深度 / 节点数 / 远程拉取次数 / 图片数 / 字符数，并做 forward id 去重防环；超限截断并在备注提示，不拖死 bot |
 
@@ -238,6 +241,12 @@ astrbot_plugin_isittrue/
 ```
 
 ## 更新日志
+
+### v1.9.0
+
+- **feat**: 没有引用消息、正文里只有触发词时，默认核查群里**触发消息的前一条消息**：通过 OneBot `get_group_msg_history` 定位相邻消息（排除当前消息，按时间/顺序判断正向反向返回），拉不到时保持原来的「请 @我 并说明要核实的内容」提示；不改变显式引用与合并转发的优先级
+- **feat**: 判定结果末尾附 `📚 参考来源`：从本次联网搜索实际取回的信源里去重，按域名可信度排序（官方/学术 → 权威媒体与工具文档 → 主流门户 → 社交/UGC），默认展示 5 条；Tavily / Grok 用结构化来源，内置工具与 Anysearch 从正文兜底提取 URL
+- **feat**: 新增配置 `show_sources`（默认 `true`）与 `max_sources`（默认 5，范围 1-10）；缓存会连同末尾来源一起复用，`unknown` 仍不缓存
 
 ### v1.8.7
 

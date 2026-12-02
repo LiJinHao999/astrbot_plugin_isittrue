@@ -26,7 +26,7 @@ from astrbot.core.utils.quoted_message_parser import (
 )
 
 LOG_PREFIX = "[是真的吗]"
-PLUGIN_VERSION = "1.8.7"
+PLUGIN_VERSION = "1.9.0"
 DEFAULT_TRIGGER_PHRASES = ("真的吗",)
 DEFAULT_TRUE_LABEL = "✅ 真的喵"
 DEFAULT_FALSE_LABEL = "❌ 假的喵"
@@ -62,6 +62,164 @@ DEFAULT_ERROR_EMOJI_IDS: tuple[int, ...] = ()
 REPLY_QUOTE_MODES = ("quote", "at", "none")
 DEFAULT_MAX_SEARCH_QUERIES = 2
 # 联网搜索渠道（与 AstrBot 框架 provider_settings.websearch_provider 取值对齐）
+DEFAULT_MAX_SOURCES = 5
+# 参考来源可信度分层：0=官方/学术，1=权威媒体与工具官方文档，2=主流门户，3=社交/UGC
+_SOURCE_TIER0_SUFFIXES = (".gov", ".gov.cn", ".edu", ".edu.cn", ".mil", ".int")
+_SOURCE_TIER0_HOSTS = (
+    "who.int",
+    "un.org",
+    "europa.eu",
+    "worldbank.org",
+    "imf.org",
+    "oecd.org",
+    "wto.org",
+)
+_SOURCE_TIER1_HOSTS = (
+    "news.cn",
+    "xinhuanet.com",
+    "people.com.cn",
+    "cctv.com",
+    "chinanews.com.cn",
+    "chinadaily.com.cn",
+    "gmw.cn",
+    "thepaper.cn",
+    "caixin.com",
+    "reuters.com",
+    "apnews.com",
+    "bbc.com",
+    "bbc.co.uk",
+    "nytimes.com",
+    "washingtonpost.com",
+    "economist.com",
+    "wikipedia.org",
+    "britannica.com",
+    "nature.com",
+    "science.org",
+    "sciencedirect.com",
+    "arxiv.org",
+    "github.com",
+    "docs.python.org",
+    "developer.mozilla.org",
+)
+_SOURCE_TIER2_HOSTS = (
+    "sina.com.cn",
+    "sohu.com",
+    "163.com",
+    "qq.com",
+    "ifeng.com",
+    "jiemian.com",
+    "36kr.com",
+    "ithome.com",
+    "cnbeta.com",
+    "oschina.net",
+    "baike.baidu.com",
+)
+_SOURCE_TIER3_HOSTS = (
+    "weibo.com",
+    "weibo.cn",
+    "tieba.baidu.com",
+    "douyin.com",
+    "bilibili.com",
+    "zhihu.com",
+    "xiaohongshu.com",
+    "douban.com",
+    "csdn.net",
+    "jianshu.com",
+    "mp.weixin.qq.com",
+    "x.com",
+    "twitter.com",
+    "facebook.com",
+    "instagram.com",
+    "reddit.com",
+    "youtube.com",
+    "medium.com",
+    "quora.com",
+    "linkedin.com",
+)
+_SOURCE_URL_RE = re.compile(r"https?://[^\s<>\"'`()\[\]{}，。；：、（）【】《》]+")
+
+
+def _collect_source_urls(
+    text: str, out: list[dict[str, str]] | None
+) -> None:
+    """从搜索结果正文里兜底提取 URL（内置工具/Anysearch 常只回文本）。"""
+    if out is None or not text:
+        return
+    for match in _SOURCE_URL_RE.finditer(text):
+        url = _normalize_source_url(match.group(0))
+        if url:
+            out.append({"url": url, "title": ""})
+
+def _onebot_message_time(message: dict[str, Any]) -> int:
+    try:
+        return int(message.get("time") or message.get("timestamp") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _onebot_message_seq(message: dict[str, Any]) -> int:
+    try:
+        return int(str(message.get("message_id") or message.get("id") or "").strip())
+    except (TypeError, ValueError):
+        return 0
+
+def _source_host_matches(host: str, hosts: tuple[str, ...]) -> bool:
+    return any(host == name or host.endswith("." + name) for name in hosts)
+
+
+def _source_trust_tier(url: str) -> int:
+    """按域名给参考来源排可信度，数值越小越可信。"""
+    try:
+        host = (urlsplit(url).hostname or "").strip().lower()
+    except ValueError:
+        return 4
+    if not host:
+        return 4
+    if host.endswith(_SOURCE_TIER0_SUFFIXES) or _source_host_matches(
+        host, _SOURCE_TIER0_HOSTS
+    ):
+        return 0
+    if _source_host_matches(host, _SOURCE_TIER1_HOSTS):
+        return 1
+    if _source_host_matches(host, _SOURCE_TIER2_HOSTS):
+        return 2
+    if _source_host_matches(host, _SOURCE_TIER3_HOSTS):
+        return 3
+    return 4
+
+
+def _normalize_source_url(url: str) -> str:
+    cleaned = (url or "").strip().strip("<>\"'")
+    cleaned = cleaned.rstrip(".,;:!?)]}>,，。；：、）】》")
+    if not cleaned.lower().startswith(("http://", "https://")):
+        return ""
+    try:
+        parts = urlsplit(cleaned)
+    except ValueError:
+        return ""
+    if not parts.netloc:
+        return ""
+    return cleaned
+
+
+def _source_dedupe_key(url: str) -> str:
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url.lower()
+    host = (parts.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    path = parts.path.rstrip("/") or "/"
+    query = "&".join(
+        sorted(
+            part
+            for part in parts.query.split("&")
+            if part and not part.split("=", 1)[0].lower().startswith("utm_")
+        )
+    )
+    return f"{host}{path}?{query}" if query else f"{host}{path}"
+
 SEARCH_PROVIDER_OPTIONS = (
     "auto",
     "tavily",
@@ -1033,6 +1191,11 @@ class IsItTrue(Star):
         self.max_search_chars: int = max(
             200, int(config.get("max_search_chars", 2000) or 2000)
         )
+# 参考来源展示（末尾信源链接）
+        self.show_sources: bool = _config_bool(config, "show_sources", True)
+        self.max_sources: int = _config_int(
+            config, "max_sources", DEFAULT_MAX_SOURCES, 1, 10
+        )
         # 合并转发兜底：深度/节点/远程拉取/图片，全部硬夹紧
         self.max_forward_depth: int = min(
             8,
@@ -1434,6 +1597,7 @@ class IsItTrue(Star):
         if plan_note:
             notes.append(plan_note)
 
+        source_candidates: list[dict[str, str]] = []
         search_block = ""
         if self.enable_web_search:
             if need_search and queries:
@@ -1445,7 +1609,9 @@ class IsItTrue(Star):
                 )
                 for search_label, q in self._search_items(claim, queries):
                     logger.info(f"{LOG_PREFIX} 准备联网搜索：{q!r}")
-                    one = await self._web_search(q, event=event, claim=claim)
+                    one = await self._web_search(
+                        q, event=event, claim=claim, source_sink=source_candidates
+                    )
                     if one:
                         blocks.append(f"### 查询：{search_label}\n{one}")
                         logger.info(
@@ -1533,6 +1699,7 @@ class IsItTrue(Star):
             verdict = "unknown"
         if self.unknown_roast_prompt:
             content = self._compose_verdict_content(verdict, content)
+        content = self._append_source_section(content, source_candidates)
         logger.info(
             f"{LOG_PREFIX} 判定完成 | 模型={model_name} degraded={degraded}"
             f" verdict={verdict}"
@@ -1542,6 +1709,43 @@ class IsItTrue(Star):
         if verdict in ("true", "false"):
             self._store_cache(cache_key, content)
         return [event.chain_result(self._build_result_chain(content, event))]
+
+# 末尾参考来源：去重 + 按域名可信度排序后截取
+    def _append_source_section(
+        self, content: str, candidates: list[dict[str, str]]
+    ) -> str:
+        if not self.show_sources or not candidates:
+            return content
+        unique: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for item in candidates:
+            if not isinstance(item, dict):
+                continue
+            url = _normalize_source_url(str(item.get("url") or ""))
+            if not url:
+                continue
+            key = _source_dedupe_key(url)
+            if key in seen:
+                continue
+            seen.add(key)
+            title = " ".join(str(item.get("title") or "").split())
+            if _grok_is_junk_title(title):
+                title = ""
+            unique.append({"url": url, "title": title[:80]})
+        if not unique:
+            return content
+        unique.sort(key=lambda item: _source_trust_tier(item["url"]))
+        selected = unique[: max(1, int(self.max_sources))]
+        lines = ["📚 参考来源"]
+        for index, item in enumerate(selected, 1):
+            title = item["title"]
+            if title:
+                lines.append(f"{index}. {title} — {item['url']}")
+            else:
+                lines.append(f"{index}. {item['url']}")
+        body = (content or "").rstrip()
+        section = "\n".join(lines)
+        return f"{body}\n\n{section}" if body else section
 
     def _cache_key(self, event: AstrMessageEvent, bundle: dict[str, Any]) -> str:
         """请求级缓存键：优先被引用消息 ID，取不到再用待核内容指纹。"""
@@ -2524,10 +2728,28 @@ class IsItTrue(Star):
                 break
         return out
 
+# 兼容旧的 _search_with 覆写：只接受四参时退回不带 source_sink 的调用
+    async def _search_with_source_sink(
+        self,
+        provider: str,
+        query: str,
+        event: AstrMessageEvent | None,
+        claim: str,
+        source_sink: list[dict[str, str]] | None,
+    ) -> str:
+        try:
+            return await self._search_with(
+                provider, query, event, claim, source_sink=source_sink
+            )
+        except TypeError as e:
+            if "source_sink" not in str(e):
+                raise
+            return await self._search_with(provider, query, event, claim)
     async def _web_search(
         self, query: str,
         event: AstrMessageEvent | None = None,
         claim: str = "",
+        source_sink: list[dict[str, str]] | None = None,
     ) -> str:
         """搜索渠道适配层入口。
 
@@ -2541,8 +2763,11 @@ class IsItTrue(Star):
 
         provider = self.search_provider
         if provider != "auto":
+            before = len(source_sink) if source_sink is not None else 0
             try:
-                result = await self._search_with(provider, query, event, claim)
+                result = await self._search_with_source_sink(
+                    provider, query, event, claim, source_sink
+                )
                 if result:
                     return result
             except Exception as e:  # noqa: BLE001
@@ -2550,31 +2775,48 @@ class IsItTrue(Star):
 # 显式指定 grok_search 但重试用尽仍失败/超时：回退其它渠道（可在配置里关闭）
             if provider == "grok_search" and self.grok_search_fallback:
                 logger.info(f"{LOG_PREFIX} Grok 搜索未取到结果，回退其它搜索渠道")
-                return await self._search_fallback(query, event, claim, skip="grok_search")
+                if source_sink is not None:
+                    del source_sink[before:]
+                return await self._search_fallback(
+                    query, event, claim, skip="grok_search",
+                    source_sink=source_sink,
+                )
+            if source_sink is not None:
+                del source_sink[before:]
             return ""
 
-        return await self._search_fallback(query, event, claim)
+        return await self._search_fallback(
+            query, event, claim, source_sink=source_sink
+        )
 # 降级链：按 auto 顺序依次尝试，任一渠道返回非空即停止
     async def _search_fallback(
         self, query: str,
         event: AstrMessageEvent | None = None,
         claim: str = "",
         skip: str = "",
+        source_sink: list[dict[str, str]] | None = None,
     ) -> str:
         """依次尝试各渠道，`skip` 用于跳过刚失败过的渠道。"""
         last_err: Exception | None = None
         for cand in self._auto_search_order():
             if cand == skip:
                 continue
+            before = len(source_sink) if source_sink is not None else 0
             try:
-                result = await self._search_with(cand, query, event, claim)
+                result = await self._search_with_source_sink(
+                    cand, query, event, claim, source_sink
+                )
                 if result:
                     logger.info(f"{LOG_PREFIX} {cand} 搜索成功，已停止降级")
                     return result
                 logger.info(f"{LOG_PREFIX} {cand} 返回空结果，尝试下一渠道")
+                if source_sink is not None:
+                    del source_sink[before:]
             except Exception as e:  # noqa: BLE001
                 last_err = e
                 logger.warning(f"{LOG_PREFIX} {cand} 搜索失败，尝试下一渠道：{e}")
+                if source_sink is not None:
+                    del source_sink[before:]
         if last_err:
             logger.warning(f"{LOG_PREFIX} 全部搜索渠道失败：{last_err}")
         return ""
@@ -2618,17 +2860,20 @@ class IsItTrue(Star):
         query: str,
         event: AstrMessageEvent | None = None,
         claim: str = "",
+        source_sink: list[dict[str, str]] | None = None,
     ) -> str:
         """按渠道分发：tavily 直连 / anysearch 工具或内联 / 其余走框架内置工具。"""
         if provider == "anysearch":
-            return await self._anysearch_search(query, event)
+            return await self._anysearch_search(query, event, source_sink)
         if provider == "tavily":
-            return await self._tavily_search(query)
+            return await self._tavily_search(query, source_sink)
         if provider == "grok_search":
-            return await self._grok_search(query, claim=claim)
-        return await self._builtin_tool_search(provider, query, event)
+            return await self._grok_search(query, claim=claim, source_sink=source_sink)
+        return await self._builtin_tool_search(provider, query, event, source_sink)
 
-    async def _tavily_search(self, query: str) -> str:
+    async def _tavily_search(
+        self, query: str, source_sink: list[dict[str, str]] | None = None
+    ) -> str:
         """直连 Tavily /search：从框架配置读取 Key，round-robin + 失败自动换 Key。"""
         keys = self._read_framework_keys("websearch_tavily_key")
         if not keys:
@@ -2664,6 +2909,8 @@ class IsItTrue(Star):
                         for item in items[:5]:
                             title = str(item.get("title") or "无标题")
                             url = str(item.get("url") or "")
+                            if source_sink is not None and url:
+                                source_sink.append({"url": url, "title": title})
                             content = str(item.get("content") or "")
                             lines.append(
                                 f"### {title}\n- **URL**: {url}\n- **内容**: {content[:500]}"
@@ -2682,7 +2929,12 @@ class IsItTrue(Star):
             logger.warning(f"{LOG_PREFIX} Tavily 全部 Key 失败：{last_err}")
             raise last_err
         return "",
-    async def _grok_search(self, query: str, claim: str = "") -> str:
+    async def _grok_search(
+        self,
+        query: str,
+        claim: str = "",
+        source_sink: list[dict[str, str]] | None = None,
+    ) -> str:
         """Grok 联网搜索渠道（移植 GrokSearch-rs 的 Responses / chat-completions 适配）。
 
         与 MCP 版同一原理：把问题作为一条 user 消息发给带 web_search 工具的模型，
@@ -2762,6 +3014,8 @@ class IsItTrue(Star):
         if not text and not sources:
             logger.info(f"{LOG_PREFIX} Grok 搜索返回空正文且无来源")
             return ""
+        if source_sink is not None:
+            source_sink.extend(sources)
         merged = self._format_grok_search_results(text, sources)
         return self._truncate(merged, self.max_search_chars)
 
@@ -2948,7 +3202,10 @@ class IsItTrue(Star):
         return "\n\n".join(blocks)
 
     async def _anysearch_search(
-        self, query: str, event: AstrMessageEvent | None = None
+        self,
+        query: str,
+        event: AstrMessageEvent | None = None,
+        source_sink: list[dict[str, str]] | None = None,
     ) -> str:
         """Anysearch 渠道：优先 anysearch_search 工具，否则内联 HTTP 直连。"""
         try:
@@ -2960,7 +3217,9 @@ class IsItTrue(Star):
                     tool.run(event, query=query, max_results=5),
                     timeout=self.search_timeout,
                 )
-                return self._truncate(str(result or "").strip(), self.max_search_chars)
+                text = self._truncate(str(result or "").strip(), self.max_search_chars)
+                _collect_source_urls(text, source_sink)
+                return text
 
             api_key = self._read_anysearch_api_key()
             logger.info(f"{LOG_PREFIX} 使用内置 Anysearch HTTP 客户端搜索")
@@ -2971,7 +3230,9 @@ class IsItTrue(Star):
                 client.search(query, max_results=5),
                 timeout=self.search_timeout + 5,
             )
-            return self._truncate(str(result or "").strip(), self.max_search_chars)
+            text = self._truncate(str(result or "").strip(), self.max_search_chars)
+            _collect_source_urls(text, source_sink)
+            return text
         except TimeoutError as e:
             logger.warning(f"{LOG_PREFIX} Anysearch 搜索超时：{e}")
             return ""
@@ -2980,7 +3241,11 @@ class IsItTrue(Star):
             return ""
 
     async def _builtin_tool_search(
-        self, provider: str, query: str, event: AstrMessageEvent | None = None
+        self,
+        provider: str,
+        query: str,
+        event: AstrMessageEvent | None = None,
+        source_sink: list[dict[str, str]] | None = None,
     ) -> str:
         """调用框架内置 web_search_{provider} 工具（如 bocha/brave/firecrawl 等）。"""
         tool_manager = getattr(self.context, "get_llm_tool_manager", lambda: None)()
@@ -3003,7 +3268,9 @@ class IsItTrue(Star):
             text = str(getattr(result, "result", result) or "").strip()
             if not text or text.startswith("Error:"):
                 return ""
-            return self._truncate(text, self.max_search_chars)
+            text = self._truncate(text, self.max_search_chars)
+            _collect_source_urls(text, source_sink)
+            return text
         except Exception as e:  # noqa: BLE001
             logger.warning(f"{LOG_PREFIX} 内置工具 web_search_{provider} 调用失败：{e}")
             return ""
@@ -3207,6 +3474,23 @@ class IsItTrue(Star):
                     "supplement": current_text,
                     "image_note": image_note,
                 }
+# 没有引用、合并转发，且本句只发了触发词时，默认核查群里上一条消息
+        if not current_text and not current_images:
+            previous_text, previous_images, previous_note = (
+                await self._fetch_previous_group_message(event)
+            )
+            if previous_text or previous_images:
+                logger.info(
+                    f"{LOG_PREFIX} 无引用消息，改用前一条群消息 | "
+                    f"text_len={len(previous_text)} images={len(previous_images)}"
+                )
+                return {
+                    "source": "前一条消息",
+                    "text": previous_text,
+                    "images": previous_images,
+                    "supplement": "",
+                    "image_note": previous_note,
+                }
 
         return {
             "source": "当前消息",
@@ -3215,6 +3499,122 @@ class IsItTrue(Star):
             "supplement": "",
             "image_note": "",
         }
+
+# 无引用时的兜底：通过 OneBot 群消息历史取触发消息的前一条
+    async def _fetch_previous_group_message(
+        self, event: AstrMessageEvent
+    ) -> tuple[str, list[str], str]:
+        """Best-effort fetch of the group message right before the trigger."""
+        try:
+            if event.get_platform_name() != "aiocqhttp":
+                return "", [], ""
+        except Exception:  # noqa: BLE001
+            return "", [], ""
+        group_id = self._safe_group_id(event)
+        if not group_id:
+            return "", [], ""
+        client = getattr(event, "bot", None)
+        if client is None:
+            return "", [], ""
+
+        api = getattr(client, "api", client)
+        method = getattr(api, "get_group_msg_history", None)
+        try:
+            if callable(method):
+                payload = await asyncio.wait_for(
+                    method(group_id=group_id, count=10), timeout=10
+                )
+            elif callable(getattr(client, "call_action", None)):
+                payload = await asyncio.wait_for(
+                    client.call_action(
+                        "get_group_msg_history", group_id=group_id, count=10
+                    ),
+                    timeout=10,
+                )
+            else:
+                return "", [], ""
+        except asyncio.TimeoutError:
+            logger.warning(f"{LOG_PREFIX} 拉取群消息历史超时，跳过前一条消息回退")
+            return "", [], ""
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"{LOG_PREFIX} 拉取群消息历史失败，跳过前一条消息回退：{e}")
+            return "", [], ""
+
+        if isinstance(payload, dict) and "data" in payload:
+            payload = payload.get("data")
+        if isinstance(payload, dict):
+            messages = payload.get("messages") or []
+        elif isinstance(payload, list):
+            messages = payload
+        else:
+            messages = []
+        if not isinstance(messages, list) or not messages:
+            return "", [], ""
+
+        ordered = [item for item in messages if isinstance(item, dict)]
+        if not ordered:
+            return "", [], ""
+
+        current_id = self._event_message_id(event)
+        chosen: dict[str, Any] | None = None
+        if current_id:
+            index = next(
+                (
+                    i
+                    for i, item in enumerate(ordered)
+                    if str(item.get("message_id") or item.get("id") or "").strip()
+                    == current_id
+                ),
+                -1,
+            )
+            if index >= 0:
+                ascending = True
+                if len(ordered) > 1:
+                    first_ts = _onebot_message_time(ordered[0])
+                    last_ts = _onebot_message_time(ordered[-1])
+                    if first_ts and last_ts:
+                        ascending = first_ts <= last_ts
+                neighbor = index - 1 if ascending else index + 1
+                if not 0 <= neighbor < len(ordered):
+                    return "", [], ""
+                chosen = ordered[neighbor]
+
+        if chosen is None:
+            try:
+                current_ts = int(getattr(event.message_obj, "timestamp", 0) or 0)
+            except Exception:  # noqa: BLE001
+                current_ts = 0
+            candidates = [
+                (_onebot_message_time(item), _onebot_message_seq(item), item)
+                for item in ordered
+                if str(item.get("message_id") or item.get("id") or "").strip()
+                != current_id
+            ]
+            if not candidates:
+                return "", [], ""
+            if current_ts:
+                before = [c for c in candidates if c[0] and c[0] < current_ts]
+                if not before:
+                    before = [c for c in candidates if c[0] and c[0] <= current_ts]
+                pool = before or candidates
+            else:
+                pool = candidates
+            chosen = max(pool, key=lambda item: (item[0], item[1]))[2]
+
+        content = (
+            chosen.get("message")
+            or chosen.get("content")
+            or chosen.get("raw_message")
+            or []
+        )
+        text, images = await self._parse_onebot_content(
+            event, content, budget=self._new_forward_budget(), depth=1
+        )
+        text = (text or "").strip()
+        images = list(dict.fromkeys(images))
+        if not text and not images:
+            return "", [], ""
+        return text, images, ""
 
     def _new_forward_budget(self) -> _ForwardBudget:
         return _ForwardBudget(

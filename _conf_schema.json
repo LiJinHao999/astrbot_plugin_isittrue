@@ -284,6 +284,24 @@
     "hint": "联网搜索结果写入 prompt 的上限",
     "default": 2000
   },
+"show_sources": {
+    "description": "判定结果末尾附参考来源链接",
+    "type": "bool",
+    "hint": "从本次联网搜索取回的信源里挑主要链接，按可信度排序后附在回复末尾；关闭则只保留模型正文。",
+    "default": true,
+    "condition": {
+      "enable_web_search": true
+    }
+  },
+  "max_sources": {
+    "description": "末尾最多展示几条参考来源",
+    "type": "int",
+    "hint": "按可信度排序后截取，默认 5（范围 1-10）。",
+    "default": 5,
+    "condition": {
+      "enable_web_search": true
+    }
+  },
   "true_label": {
     "description": "判定为真时的展示文案",
     "type": "string",
